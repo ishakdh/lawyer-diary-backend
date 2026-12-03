@@ -51,7 +51,7 @@ app.use(helmet());
 
 // 3. Strict CORS Configuration
 const allowedOrigins = [
-    'https://app.lawyer.trvnx.com',
+    'https://app.lawyer.linduxbd.com',
     'http://localhost:5173',
     'http://localhost:3000'
 ];
