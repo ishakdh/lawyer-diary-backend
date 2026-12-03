@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('../config/db');
 const { authenticateToken, requireAdmin } = require('../middleware/authenticateToken');
+const { normalizeAiPricing } = require('../utils/aiPricing');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -71,6 +72,11 @@ router.put('/users/:id/fees', async (req, res) => {
 router.put('/settings', async (req, res) => {
     try {
         const settingsToUpdate = req.body;
+
+        // Clean up the AI plan so a typo can't break billing
+        if (settingsToUpdate.ai_pricing !== undefined) {
+            settingsToUpdate.ai_pricing = normalizeAiPricing(settingsToUpdate.ai_pricing);
+        }
 
         for (const [key, value] of Object.entries(settingsToUpdate)) {
             if (value !== undefined) {
