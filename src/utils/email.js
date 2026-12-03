@@ -1,19 +1,21 @@
 // src/utils/email.js
-// Sends OTP emails through any SMTP provider (configured for Brevo).
+// Sends OTP emails through any SMTP provider (Gmail, Brevo, Resend, ...).
 //
-// Required environment variables (set them in Coolify, never commit them):
-//   SMTP_HOST=smtp-relay.brevo.com
+// Environment variables (set them in Coolify, never commit them).
+// Gmail example:
+//   SMTP_HOST=smtp.gmail.com
 //   SMTP_PORT=587
-//   SMTP_USER=<Brevo SMTP login>
-//   SMTP_PASS=<Brevo SMTP key>
-//   MAIL_FROM="Lawyer Diary <no-reply@linduxbd.com>"
+//   SMTP_USER=yourapp@gmail.com
+//   SMTP_PASS=<16-character Google App Password>
+//   MAIL_FROM="Lawyer Diary <yourapp@gmail.com>"   (optional, defaults to SMTP_USER)
 //
 // If SMTP is not configured, the OTP is printed to the server log instead,
 // so the flow can still be tested locally.
 const nodemailer = require('nodemailer');
 
 const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS } = process.env;
-const MAIL_FROM = process.env.MAIL_FROM || 'Lawyer Diary <no-reply@linduxbd.com>';
+// Gmail only allows sending as the logged-in address, so default to SMTP_USER
+const MAIL_FROM = process.env.MAIL_FROM || (SMTP_USER ? `Lawyer Diary <${SMTP_USER}>` : 'Lawyer Diary <no-reply@linduxbd.com>');
 const isConfigured = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
 
 const transporter = isConfigured
@@ -21,7 +23,8 @@ const transporter = isConfigured
         host: SMTP_HOST,
         port: Number(SMTP_PORT) || 587,
         secure: Number(SMTP_PORT) === 465, // 587 uses STARTTLS
-        auth: { user: SMTP_USER, pass: SMTP_PASS },
+        // Google shows App Passwords with spaces; strip them in case they were pasted
+        auth: { user: SMTP_USER, pass: SMTP_PASS.replace(/\s+/g, '') },
     })
     : null;
 
