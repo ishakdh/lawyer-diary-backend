@@ -62,6 +62,23 @@ pool.on('error', (err) => {
             // Columns likely already exist, safely ignore
         }
 
+        // Account on/off switch used by the admin panel and checked at login
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;`);
+
+        // One pending OTP per phone number (registration or password reset)
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS otp_sessions (
+                phone_number VARCHAR(50) PRIMARY KEY,
+                otp_code VARCHAR(10) NOT NULL,
+                purpose VARCHAR(20) NOT NULL,
+                payload JSONB,
+                expires_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        // Counts wrong guesses so a code cannot be brute-forced
+        await pool.query(`ALTER TABLE otp_sessions ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0;`);
+
         // Automatically create the cases table if it does not exist
         await pool.query(`
             CREATE TABLE IF NOT EXISTS cases (
