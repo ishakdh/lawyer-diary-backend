@@ -107,4 +107,43 @@ const sendOtpEmail = async ({ to, code, purpose, name, minutes = 10 }) => {
     }
 };
 
-module.exports = { sendOtpEmail };
+/**
+ * Sent instead of a code when someone signs up with a phone or email that already
+ * has an account. The app shows the same "check your email" screen either way,
+ * so nobody can find out which phones/emails are registered.
+ */
+const sendAccountExistsEmail = async ({ to }) => {
+    const subject = 'About your Lawyer Diary sign-up';
+    const heading = 'You may already have an account';
+    const line = 'Someone (hopefully you) tried to create a Lawyer Diary account with this email address, '
+        + 'but an account with these details already exists, so no new account was created. '
+        + 'You can sign in, or use "Forget Password?" on the sign-in screen to reset your password. '
+        + 'If this was not you, you can ignore this email.';
+
+    if (!isConfigured) {
+        console.log(`\n=== EMAIL NOTICE (SMTP not configured) ===\nTo: ${to} | ${heading}\n==========================================\n`);
+        return true;
+    }
+
+    try {
+        await transporter.sendMail({
+            from: MAIL_FROM,
+            to,
+            subject,
+            text: `${heading}\n\n${line}`,
+            html: `<!doctype html><html><body style="margin:0;padding:24px;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+<div style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:12px;padding:32px;">
+<div style="font-size:20px;font-weight:bold;color:#011036;padding-bottom:8px;">Lawyer Diary</div>
+<div style="font-size:16px;font-weight:bold;padding-bottom:12px;">${escapeHtml(heading)}</div>
+<div style="font-size:14px;line-height:1.5;">${escapeHtml(line)}</div>
+</div></body></html>`,
+        });
+        console.log(`[EMAIL] Account-exists notice sent to ${to}`);
+        return true;
+    } catch (err) {
+        console.error('[EMAIL] Failed to send notice email:', err.message);
+        return false;
+    }
+};
+
+module.exports = { sendOtpEmail, sendAccountExistsEmail };

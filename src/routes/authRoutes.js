@@ -4,8 +4,9 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../config/db');
-const { sendOtpEmail } = require('../utils/email');
-const authenticateToken = require('../middleware/authenticateToken');
+const rateLimit = require('express-rate-limit');
+const { sendOtpEmail, sendAccountExistsEmail } = require('../utils/email');
+const { authenticateToken, requireOwner } = require('../middleware/authenticateToken');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -13,6 +14,45 @@ const JWT_SECRET = process.env.JWT_SECRET;
 const OTP_TTL_MINUTES = 10;
 const MAX_OTP_ATTEMPTS = 5;
 const MIN_PASSWORD_LENGTH = 6;
+
+// Email-sending limits (protect inboxes and the Gmail ~500/day quota)
+const RESEND_WAIT_SECONDS = 60;     // one code per address per minute
+const MAX_CODES_PER_HOUR = 5;       // per email address
+
+// Per-IP limit on the two routes that send email
+const otpEmailLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, message: 'Too many code requests from this network. Please wait 15 minutes and try again.' }
+});
+
+/**
+ * Per-address throttle. Applied the same way whether or not an account exists,
+ * so it reveals nothing. Returns an error message, or null if sending is allowed.
+ */
+const checkEmailThrottle = async (email) => {
+    const result = await db.query(`
+        SELECT
+            COUNT(*) FILTER (WHERE sent_at > NOW() - make_interval(secs => $2))::int AS last_minute,
+            COUNT(*) FILTER (WHERE sent_at > NOW() - INTERVAL '1 hour')::int AS last_hour
+        FROM otp_email_log
+        WHERE recipient = $1 AND sent_at > NOW() - INTERVAL '1 hour'
+    `, [email, RESEND_WAIT_SECONDS]);
+    const { last_minute, last_hour } = result.rows[0];
+    if (last_minute > 0) return `Please wait ${RESEND_WAIT_SECONDS} seconds before requesting another code.`;
+    if (last_hour >= MAX_CODES_PER_HOUR) return 'Too many codes were requested for this email. Please try again in an hour.';
+    return null;
+};
+
+const logEmailSent = (email) =>
+    db.query('INSERT INTO otp_email_log (recipient) VALUES ($1)', [email]).catch(err =>
+        console.warn('[OTP] Could not log email send:', err.message));
+
+// Same reply for new and existing accounts (no account enumeration)
+const SIGNUP_SENT_MESSAGE = (email) => `We have sent a message to ${email}. Please check your inbox and spam folder.`;
+const RESET_SENT_MESSAGE = (email) => `If an account exists for ${email}, a reset code has been sent. Please check your inbox and spam folder.`;
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const normalizeEmail = (email) => String(email || '').trim().toLowerCase();
@@ -129,7 +169,7 @@ router.post('/login', async (req, res) => {
 });
 
 // 1. REGISTER - STEP 1: Validate details and email an OTP
-router.post('/register-request', async (req, res) => {
+router.post('/register-request', otpEmailLimiter, async (req, res) => {
     const { full_name, password, address, auto_sms_enabled, referred_by_code } = req.body;
     const phone = String(req.body.phone || '').trim();
     const email = normalizeEmail(req.body.email);
@@ -145,11 +185,16 @@ router.post('/register-request', async (req, res) => {
             return res.status(400).json({ success: false, message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
         }
 
-        const phoneExists = await db.query('SELECT 1 FROM users WHERE phone_number = $1', [phone]);
-        if (phoneExists.rows.length > 0) return res.status(400).json({ success: false, message: 'Phone number already registered.' });
+        const throttle = await checkEmailThrottle(email);
+        if (throttle) return res.status(429).json({ success: false, message: throttle });
 
-        if (await findUserByEmail(email)) {
-            return res.status(400).json({ success: false, message: 'This email is already registered.' });
+        // If the phone or email is already registered, email a notice instead of a code.
+        // The reply is identical either way, so this can't be used to check who is registered.
+        const phoneExists = await db.query('SELECT 1 FROM users WHERE phone_number = $1', [phone]);
+        if (phoneExists.rows.length > 0 || await findUserByEmail(email)) {
+            await sendAccountExistsEmail({ to: email });
+            await logEmailSent(email);
+            return res.json({ success: true, message: SIGNUP_SENT_MESSAGE(email) });
         }
 
         // Hash now so the plain password is never stored, even temporarily
@@ -170,8 +215,9 @@ router.post('/register-request', async (req, res) => {
         if (!sent) {
             return res.status(502).json({ success: false, message: 'Could not send the verification email. Please check the address and try again.' });
         }
+        await logEmailSent(email);
 
-        res.json({ success: true, message: `A verification code has been sent to ${email}.` });
+        res.json({ success: true, message: SIGNUP_SENT_MESSAGE(email) });
     } catch (error) {
         console.error('[REGISTER REQUEST ERROR]', error);
         res.status(500).json({ success: false, message: 'Server error requesting registration.' });
@@ -260,21 +306,28 @@ router.post('/register-verify', async (req, res) => {
 });
 
 // FORGOT PASSWORD - STEP 1: Email a reset OTP
-router.post('/forgot-password-request', async (req, res) => {
+router.post('/forgot-password-request', otpEmailLimiter, async (req, res) => {
     try {
         const email = normalizeEmail(req.body.email);
         if (!isValidEmail(email)) return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
 
+        const throttle = await checkEmailThrottle(email);
+        if (throttle) return res.status(429).json({ success: false, message: throttle });
+
+        // Same reply whether or not the account exists (no account enumeration)
         const user = await findUserByEmail(email);
-        if (!user) return res.status(404).json({ success: false, message: 'No account found with this email address.' });
+        if (user) {
+            const otpCode = generateOtp();
+            await saveOtpSession(user.phone_number, otpCode, 'RESET', { email });
 
-        const otpCode = generateOtp();
-        await saveOtpSession(user.phone_number, otpCode, 'RESET', { email });
+            const sent = await sendOtpEmail({ to: user.email, code: otpCode, purpose: 'RESET', name: user.full_name, minutes: OTP_TTL_MINUTES });
+            if (sent) await logEmailSent(email);
+            else console.error(`[FORGOT REQUEST] Reset email to ${email} could not be sent. Check SMTP settings.`);
+        } else {
+            await logEmailSent(email); // count it anyway so the limits behave the same
+        }
 
-        const sent = await sendOtpEmail({ to: user.email, code: otpCode, purpose: 'RESET', name: user.full_name, minutes: OTP_TTL_MINUTES });
-        if (!sent) return res.status(502).json({ success: false, message: 'Could not send the reset email. Please try again.' });
-
-        res.json({ success: true, message: `A reset code has been sent to ${email}.` });
+        res.json({ success: true, message: RESET_SENT_MESSAGE(email) });
     } catch (err) {
         console.error('[FORGOT REQUEST ERROR]', err);
         res.status(500).json({ success: false, message: 'Server error requesting password reset.' });
@@ -286,7 +339,7 @@ router.post('/forgot-password-verify', async (req, res) => {
     try {
         const email = normalizeEmail(req.body.email);
         const user = await findUserByEmail(email);
-        if (!user) return res.status(400).json({ success: false, message: 'Invalid or expired code.' });
+        if (!user) return res.status(400).json({ success: false, message: 'This code has expired. Please request a new one.' });
 
         const check = await checkOtp(user.phone_number, 'RESET', req.body.otp_code);
         if (!check.ok) return res.status(400).json({ success: false, message: check.message });
@@ -309,7 +362,7 @@ router.post('/reset-password', async (req, res) => {
         }
 
         const user = await findUserByEmail(email);
-        if (!user) return res.status(400).json({ success: false, message: 'Invalid or expired code.' });
+        if (!user) return res.status(400).json({ success: false, message: 'This code has expired. Please request a new one.' });
 
         const check = await checkOtp(user.phone_number, 'RESET', otp_code);
         if (!check.ok) return res.status(400).json({ success: false, message: check.message });
@@ -325,13 +378,111 @@ router.post('/reset-password', async (req, res) => {
     }
 });
 
+// PROFILE: the signed-in person's own details (staff see their own, not the lawyer's)
+const PLACEHOLDER_EMAIL = /@lawyerdiary\.com$/i;
+
+router.get('/profile', authenticateToken, async (req, res) => {
+    try {
+        const result = await db.query(
+            'SELECT full_name, email, phone_number, address, role FROM users WHERE id = $1',
+            [req.user.actual_user_id]
+        );
+        const user = result.rows[0];
+        if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+        res.json({
+            success: true,
+            profile: {
+                full_name: user.full_name || '',
+                // Old accounts got a made-up "<phone>@lawyerdiary.com" address; show it as empty
+                email: user.email && !PLACEHOLDER_EMAIL.test(user.email) ? user.email : '',
+                phone: user.phone_number,
+                address: user.address || '',
+                role: user.role || 'lawyer'
+            }
+        });
+    } catch (err) {
+        console.error('[PROFILE GET ERROR]', err);
+        res.status(500).json({ success: false, message: 'Server error loading profile.' });
+    }
+});
+
+router.put('/profile', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.is_mirror) {
+            return res.status(403).json({ success: false, message: 'Profile changes are not allowed while mirroring an account.' });
+        }
+
+        const userId = req.user.actual_user_id;
+        const fullName = String(req.body.full_name || '').trim();
+        const address = req.body.address === undefined ? undefined : String(req.body.address || '').trim();
+        const email = normalizeEmail(req.body.email);
+        const newPassword = req.body.new_password ? String(req.body.new_password) : '';
+        const currentPassword = req.body.current_password ? String(req.body.current_password) : '';
+
+        if (!fullName) return res.status(400).json({ success: false, message: 'Full name is required.' });
+
+        const userRes = await db.query('SELECT email, password FROM users WHERE id = $1', [userId]);
+        const user = userRes.rows[0];
+        if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+        const currentEmail = user.email && !PLACEHOLDER_EMAIL.test(user.email) ? user.email.toLowerCase() : '';
+        const emailChanged = email !== '' && email !== currentEmail;
+
+        if (email && !isValidEmail(email)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+        }
+        if (newPassword && newPassword.length < MIN_PASSWORD_LENGTH) {
+            return res.status(400).json({ success: false, message: `New password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
+        }
+
+        // Changing the email (used for password resets) or the password needs the current password
+        if (emailChanged || newPassword) {
+            if (!currentPassword || !(await bcrypt.compare(currentPassword, user.password))) {
+                return res.status(400).json({ success: false, message: 'Please enter your current password correctly to change your email or password.' });
+            }
+        }
+
+        if (emailChanged) {
+            const taken = await db.query('SELECT 1 FROM users WHERE LOWER(email) = $1 AND id <> $2', [email, userId]);
+            if (taken.rows.length > 0) {
+                return res.status(400).json({ success: false, message: 'This email is already used by another account.' });
+            }
+        }
+
+        const hashed = newPassword ? await bcrypt.hash(newPassword, await bcrypt.genSalt(10)) : null;
+
+        await db.query(`
+            UPDATE users
+            SET full_name = $1,
+                address = COALESCE($2, address),
+                email = CASE WHEN $3::boolean THEN $4 ELSE email END,
+                password = COALESCE($5, password)
+            WHERE id = $6
+        `, [fullName, address === undefined ? null : address, emailChanged, email, hashed, userId]);
+
+        if (newPassword) {
+            // A password change cancels any pending reset code
+            await db.query("DELETE FROM otp_sessions WHERE phone_number = (SELECT phone_number FROM users WHERE id = $1) AND purpose = 'RESET'", [userId]);
+        }
+
+        res.json({ success: true, message: 'Profile updated successfully!', full_name: fullName });
+    } catch (err) {
+        if (err.code === '23505') {
+            return res.status(400).json({ success: false, message: 'This email is already used by another account.' });
+        }
+        console.error('[PROFILE UPDATE ERROR]', err);
+        res.status(500).json({ success: false, message: 'Server error updating profile.' });
+    }
+});
+
 // POST: Add a new Staff Member/Clerk (Only a Lawyer can do this)
-router.post('/add-staff', authenticateToken, async (req, res) => {
+router.post('/add-staff', authenticateToken, requireOwner, async (req, res) => {
     const lawyerId = req.user.id;
     const { staff_name, staff_phone, staff_password } = req.body;
 
-    if (!staff_name || !staff_phone || !staff_password || staff_password.length < 4) {
-        return res.status(400).json({ success: false, message: 'Please provide name, phone, and a password (min 4 chars).' });
+    if (!staff_name || !staff_phone || !staff_password || String(staff_password).length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ success: false, message: `Please provide name, phone, and a password (min ${MIN_PASSWORD_LENGTH} chars).` });
     }
 
     try {

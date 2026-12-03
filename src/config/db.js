@@ -79,6 +79,84 @@ pool.on('error', (err) => {
         // Counts wrong guesses so a code cannot be brute-forced
         await pool.query(`ALTER TABLE otp_sessions ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0;`);
 
+        // Every OTP email sent, used to stop someone flooding inboxes / the Gmail quota
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS otp_email_log (
+                id SERIAL PRIMARY KEY,
+                recipient VARCHAR(255) NOT NULL,
+                sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query(`CREATE INDEX IF NOT EXISTS otp_email_log_recipient_idx ON otp_email_log (recipient, sent_at);`);
+
+        // Columns and tables the rest of the app uses (no-ops on an existing database)
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(10,2) DEFAULT 0.00;`);
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_permissions JSONB;`);
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_monthly_fee NUMERIC(10,2);`);
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_annual_fee NUMERIC(10,2);`);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS system_settings (
+                setting_key VARCHAR(255) PRIMARY KEY,
+                setting_value TEXT
+            );
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS wallet_transactions (
+                id SERIAL PRIMARY KEY,
+                user_id VARCHAR(255),
+                amount NUMERIC(10,2),
+                transaction_type VARCHAR(50),
+                description TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS activity_logs (
+                id SERIAL PRIMARY KEY,
+                user_id VARCHAR(255),
+                action_type VARCHAR(50),
+                description TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS hearing_logs (
+                id SERIAL PRIMARY KEY,
+                case_id INTEGER,
+                logged_by VARCHAR(255),
+                hearing_date TIMESTAMP,
+                notes TEXT,
+                court_order TEXT,
+                next_date TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS payment_webhooks (
+                id SERIAL PRIMARY KEY,
+                sender_number VARCHAR(20) NOT NULL,
+                transaction_id VARCHAR(50) UNIQUE NOT NULL,
+                gateway VARCHAR(20) NOT NULL,
+                amount NUMERIC(10, 2) NOT NULL,
+                status VARCHAR(30) DEFAULT 'WAITING FOR REQ',
+                claimed_by_user_id VARCHAR(255),
+                claimed_at TIMESTAMP,
+                received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS notifications (
+                id SERIAL PRIMARY KEY,
+                user_id VARCHAR(255),
+                title VARCHAR(255),
+                message TEXT,
+                type VARCHAR(30),
+                is_read BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        console.log('Database schema verified.');
+
         // Automatically create the cases table if it does not exist
         await pool.query(`
             CREATE TABLE IF NOT EXISTS cases (
@@ -101,6 +179,7 @@ pool.on('error', (err) => {
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         `);
+        await pool.query(`ALTER TABLE cases ADD COLUMN IF NOT EXISTS current_status VARCHAR(255);`);
         console.log('Cases table verified/created successfully.');
     } catch (err) {
         console.error('Database initialization error:', err.message);

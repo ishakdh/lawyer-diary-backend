@@ -3,17 +3,9 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('../config/db');
-const authenticateToken = require('../middleware/authenticateToken');
+const { authenticateToken, requireAdmin } = require('../middleware/authenticateToken');
 
 const JWT_SECRET = process.env.JWT_SECRET;
-
-// Guard: Ensure current requester is an active admin
-const requireAdmin = (req, res, next) => {
-    if (!req.user || !req.user.is_admin) {
-        return res.status(403).json({ success: false, message: 'Access denied: Admin only.' });
-    }
-    next();
-};
 
 router.use(authenticateToken, requireAdmin);
 
@@ -296,14 +288,26 @@ router.put('/admins/:id', async (req, res) => {
         const { id } = req.params;
         const { full_name, phone, permissions } = req.body;
 
-        await db.query(`
+        if (!full_name || !phone) {
+            return res.status(400).json({ success: false, message: 'Name and phone are required.' });
+        }
+
+        // users.id is an integer, so no ::uuid cast
+        const result = await db.query(`
             UPDATE users
             SET full_name = $1, phone_number = $2, admin_permissions = $3
-            WHERE id = $4::uuid AND is_admin = true
-        `, [full_name, phone, permissions, id]);
+            WHERE id = $4 AND is_admin = true
+            RETURNING id
+        `, [full_name, String(phone).trim(), permissions, id]);
 
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Admin not found.' });
+        }
         res.json({ success: true, message: 'Admin updated successfully.' });
     } catch (err) {
+        if (err.code === '23505') {
+            return res.status(400).json({ success: false, message: 'That phone number is already used by another account.' });
+        }
         console.error('[UPDATE ADMIN ERROR]', err);
         res.status(500).json({ success: false, message: 'Failed to update admin profile.' });
     }
@@ -389,9 +393,8 @@ router.post('/manual-recharge', async (req, res) => {
 });
 
 // GET /api/admin/payment-webhooks
-router.get('/payment-webhooks', authenticateToken, async (req, res) => {
+router.get('/payment-webhooks', async (req, res) => {
     try {
-        // Assuming req.user is verified as an admin in authenticateToken or another middleware
         const result = await db.query(`
             SELECT id, sender_number, transaction_id, gateway, amount, status, received_at 
             FROM payment_webhooks 

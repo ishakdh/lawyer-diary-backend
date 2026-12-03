@@ -8,8 +8,8 @@ const addHearingLog = async (req, res) => {
     try {
         // 1. Security Check
         const caseCheck = await db.query(
-            'SELECT id FROM cases WHERE id = $1 AND chamber_owner_id = $2',
-            [case_id, chamberOwnerId]
+            'SELECT id FROM cases WHERE id::text = $1::text AND chamber_owner_id::text = $2::text',
+            [String(case_id), String(chamberOwnerId)]
         );
 
         if (caseCheck.rows.length === 0) {
@@ -26,8 +26,8 @@ const addHearingLog = async (req, res) => {
         // 3. Automatically update the main case's next hearing date
         if (next_hearing_date) {
             await db.query(
-                'UPDATE cases SET next_hearing_date = $1 WHERE id = $2',
-                [next_hearing_date, case_id]
+                'UPDATE cases SET next_hearing_date = $1 WHERE id::text = $2::text AND chamber_owner_id::text = $3::text',
+                [next_hearing_date, String(case_id), String(chamberOwnerId)]
             );
         }
 
@@ -45,8 +45,8 @@ const getHearingsByCase = async (req, res) => {
     try {
         // 1. Security Check: Ensure the lawyer actually owns this case before showing logs
         const caseCheck = await db.query(
-            'SELECT id FROM cases WHERE id = $1 AND chamber_owner_id = $2',
-            [case_id, chamberOwnerId]
+            'SELECT id FROM cases WHERE id::text = $1::text AND chamber_owner_id::text = $2::text',
+            [String(case_id), String(chamberOwnerId)]
         );
 
         if (caseCheck.rows.length === 0) {

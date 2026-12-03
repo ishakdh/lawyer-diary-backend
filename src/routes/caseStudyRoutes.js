@@ -4,12 +4,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const { GoogleGenAI } = require('@google/genai');
 
-let authenticateToken;
-try {
-    authenticateToken = require('../middleware/authenticateToken');
-} catch (e) {
-    authenticateToken = require('../middleware/auth');
-}
+const { authenticateToken } = require('../middleware/authenticateToken');
 
 // 1. COLLECT & SANITIZE ACTIVE KEYS
 const GEMINI_KEYS = [
@@ -176,6 +171,10 @@ router.post('/analyze', authenticateToken, async (req, res) => {
 
         const isFree = usedThisMonth < 20;
 
+        if (!isFree && req.user.is_staff) {
+            return res.status(403).json({ success: false, message: 'Free AI quota used up for this month. Only the lawyer can use paid AI scans from the wallet.' });
+        }
+
         if (!isFree) {
             const walletQuery = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);
             const balance = walletQuery.rows.length > 0 ? parseFloat(walletQuery.rows[0].wallet_balance) : 0;
@@ -246,6 +245,10 @@ router.post('/chat', authenticateToken, async (req, res) => {
             const usageQuery = await db.query(`SELECT COUNT(*) as total_used FROM ai_usage_logs WHERE user_id = $1 AND EXTRACT(MONTH FROM used_at) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM used_at) = EXTRACT(YEAR FROM CURRENT_DATE)`, [String(userId)]);
             const usedThisMonth = parseInt(usageQuery.rows[0]?.total_used) || 0;
             isFree = usedThisMonth < 20;
+
+            if (!isFree && req.user.is_staff) {
+                return res.status(403).json({ success: false, message: 'Free AI quota used up for this month. Only the lawyer can use paid AI from the wallet.' });
+            }
 
             if (!isFree) {
                 const walletQuery = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);

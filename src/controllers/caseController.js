@@ -30,10 +30,25 @@ const appendNote = (existingNotes, newAddition) => {
 };
 // --------------------------------------
 
+// Case IDs are integers. Anything else (e.g. an un-synced "offline-123" id)
+// is treated as "not found" instead of crashing the query.
+const parseCaseId = (raw) => (/^\d+$/.test(String(raw)) ? String(raw) : null);
+
+// Loads a case only if it belongs to the signed-in chamber
+const findOwnedCase = async (id, ownerId, columns = '*') => {
+    const caseId = parseCaseId(id);
+    if (!caseId) return null;
+    const result = await db.query(
+        `SELECT ${columns} FROM cases WHERE id = $1 AND chamber_owner_id::text = $2::text`,
+        [caseId, String(ownerId)]
+    );
+    return result.rows[0] || null;
+};
+
 // 1. Create a new case
 exports.createCase = async (req, res) => {
     try {
-        const chamber_owner_id = req.user?.id || req.body.chamber_owner_id;
+        const chamber_owner_id = req.user.id; // never trust an owner id from the request body
         const { case_number, section, court_name, client_name, client_phone, opponent_name, next_hearing_date, notes } = req.body;
 
         if (!case_number || !client_name || !client_phone) {
@@ -101,14 +116,14 @@ exports.getCases = async (req, res) => {
 // 3. Get upcoming hearings
 exports.getUpcomingHearings = async (req, res) => {
     try {
-        const chamber_owner_id = req.user?.id || req.query.chamber_owner_id;
+        const chamber_owner_id = req.user.id;
         const query = `
             SELECT c.*, u.full_name AS lawyer_name FROM cases c
-                                                            JOIN users u ON c.chamber_owner_id = u.id
-            WHERE c.chamber_owner_id = $1 AND c.is_closed = FALSE AND DATE(c.next_hearing_date) = CURRENT_DATE + INTERVAL '1 day'
+            JOIN users u ON c.chamber_owner_id::text = u.id::text
+            WHERE c.chamber_owner_id::text = $1::text AND c.is_closed = FALSE AND DATE(c.next_hearing_date) = CURRENT_DATE + INTERVAL '1 day'
             ORDER BY c.case_number ASC;
         `;
-        const result = await db.query(query, [chamber_owner_id]);
+        const result = await db.query(query, [String(chamber_owner_id)]);
 
         const casesWithLinks = result.rows.map((row) => {
             const formattedDate = formatHearingDate(row.next_hearing_date);
@@ -136,13 +151,11 @@ exports.getUpcomingHearings = async (req, res) => {
 exports.completeHearing = async (req, res) => {
     try {
         const { id } = req.params;
-        const lawyerId = req.user?.id;
+        const lawyerId = req.user.id;
         const { hearing_note, next_hearing_date } = req.body;
 
-        const caseRes = await db.query('SELECT * FROM cases WHERE id = $1', [id]);
-        if (caseRes.rows.length === 0) return res.status(404).json({ success: false, message: 'Case not found.' });
-
-        const currentCase = caseRes.rows[0];
+        const currentCase = await findOwnedCase(id, lawyerId);
+        if (!currentCase) return res.status(404).json({ success: false, message: 'Case not found.' });
 
         let actionNotes = [];
         if (hearing_note) actionNotes.push(`Hearing Details: ${hearing_note}`);
@@ -154,12 +167,13 @@ exports.completeHearing = async (req, res) => {
         const newDateVal = next_hearing_date ? next_hearing_date : null;
 
         const updateQuery = `
-            UPDATE cases SET notes = $1, next_hearing_date = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3 RETURNING *;
+            UPDATE cases SET notes = $1, next_hearing_date = $2, updated_at = CURRENT_TIMESTAMP
+            WHERE id = $3 AND chamber_owner_id::text = $4::text RETURNING *;
         `;
-        const result = await db.query(updateQuery, [updatedNotes, newDateVal, id]);
+        const result = await db.query(updateQuery, [updatedNotes, newDateVal, currentCase.id, String(lawyerId)]);
         const updatedCase = result.rows[0];
 
-        const ownerId = lawyerId || currentCase.chamber_owner_id;
+        const ownerId = lawyerId;
         if (ownerId) {
             await db.query(
                 `INSERT INTO activity_logs (user_id, action_type, description) VALUES ($1, $2, $3);`,
@@ -176,14 +190,13 @@ exports.completeHearing = async (req, res) => {
 exports.transferCase = async (req, res) => {
     try {
         const { id } = req.params;
-        const lawyerId = req.user?.id;
+        const lawyerId = req.user.id;
         const { case_number, section, court_name } = req.body;
 
         if (!case_number) return res.status(400).json({ success: false, message: 'New case number is required.' });
 
-        const oldCaseRes = await db.query('SELECT * FROM cases WHERE id = $1', [id]);
-        if (oldCaseRes.rows.length === 0) return res.status(404).json({ success: false, message: 'Case not found.' });
-        const oldCase = oldCaseRes.rows[0];
+        const oldCase = await findOwnedCase(id, lawyerId);
+        if (!oldCase) return res.status(404).json({ success: false, message: 'Case not found.' });
 
         const transferNote = `${getTodayPrefix()} Case Transferred from Old Case No. "${oldCase.case_number}" to New Case No. "${case_number}".`;
         const updatedNotes = appendNote(oldCase.notes, transferNote);
@@ -198,13 +211,13 @@ exports.transferCase = async (req, res) => {
                 court_name = $3,
                 notes = $4,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $5
+            WHERE id = $5 AND chamber_owner_id::text = $6::text
                 RETURNING *;
         `;
-        const result = await db.query(query, [case_number, section || null, court_name || null, updatedNotes, id]);
+        const result = await db.query(query, [case_number, section || null, court_name || null, updatedNotes, oldCase.id, String(lawyerId)]);
         const updatedCase = result.rows[0];
 
-        const ownerId = lawyerId || oldCase.chamber_owner_id;
+        const ownerId = lawyerId;
         if (ownerId) {
             await db.query(
                 `INSERT INTO activity_logs (user_id, action_type, description) VALUES ($1, $2, $3);`,
@@ -222,13 +235,11 @@ exports.transferCase = async (req, res) => {
 exports.toggleCloseCase = async (req, res) => {
     try {
         const { id } = req.params;
-        const lawyerId = req.user?.id;
+        const lawyerId = req.user.id;
         const { close_reason } = req.body;
 
-        const caseRes = await db.query('SELECT is_closed, case_number, chamber_owner_id, notes FROM cases WHERE id = $1', [id]);
-        if (caseRes.rows.length === 0) return res.status(404).json({ success: false, message: 'Case not found.' });
-
-        const currentCase = caseRes.rows[0];
+        const currentCase = await findOwnedCase(id, lawyerId, 'id, is_closed, case_number, chamber_owner_id, notes');
+        if (!currentCase) return res.status(404).json({ success: false, message: 'Case not found.' });
         const isCurrentlyClosed = currentCase.is_closed;
 
         let query, values, actionText;
@@ -237,21 +248,21 @@ exports.toggleCloseCase = async (req, res) => {
             const reopenNote = `${getTodayPrefix()} Case Re-Opened.`;
             const updatedNotes = appendNote(currentCase.notes, reopenNote);
 
-            query = `UPDATE cases SET is_closed = FALSE, close_reason = NULL, notes = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *;`;
-            values = [updatedNotes, id];
+            query = `UPDATE cases SET is_closed = FALSE, close_reason = NULL, notes = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND chamber_owner_id::text = $3::text RETURNING *;`;
+            values = [updatedNotes, currentCase.id, String(lawyerId)];
             actionText = 'CASE_REOPENED';
         } else {
             const closeNote = `${getTodayPrefix()} Case Closed. Reason: ${close_reason || 'No reason provided.'}`;
             const updatedNotes = appendNote(currentCase.notes, closeNote);
 
-            query = `UPDATE cases SET is_closed = TRUE, close_reason = $1, notes = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3 RETURNING *;`;
-            values = [close_reason || 'No reason provided', updatedNotes, id];
+            query = `UPDATE cases SET is_closed = TRUE, close_reason = $1, notes = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3 AND chamber_owner_id::text = $4::text RETURNING *;`;
+            values = [close_reason || 'No reason provided', updatedNotes, currentCase.id, String(lawyerId)];
             actionText = 'CASE_CLOSED';
         }
 
         const result = await db.query(query, values);
 
-        const ownerId = lawyerId || currentCase.chamber_owner_id;
+        const ownerId = lawyerId;
         if (ownerId) {
             await db.query(
                 `INSERT INTO activity_logs (user_id, action_type, description) VALUES ($1, $2, $3);`,
@@ -268,8 +279,13 @@ exports.toggleCloseCase = async (req, res) => {
 // 7. Update case details
 exports.updateCase = async (req, res) => {
     try {
-        const { id } = req.params;
+        const caseId = parseCaseId(req.params.id);
+        if (!caseId) return res.status(404).json({ success: false, message: 'Case not found.' });
         const { case_number, section, court_name, client_name, client_phone, opponent_name, next_hearing_date, current_status, notes } = req.body;
+
+        // Only change the hearing date when the field is actually sent.
+        // Sending "" or null clears it on purpose; leaving it out keeps it.
+        const dateWasSent = Object.prototype.hasOwnProperty.call(req.body, 'next_hearing_date');
 
         const query = `
             UPDATE cases
@@ -279,13 +295,13 @@ exports.updateCase = async (req, res) => {
                 client_name = COALESCE($4, client_name),
                 client_phone = COALESCE($5, client_phone),
                 opponent_name = COALESCE($6, opponent_name),
-                next_hearing_date = $7,
+                next_hearing_date = CASE WHEN $11::boolean THEN $7::timestamp ELSE next_hearing_date END,
                 current_status = COALESCE($8, current_status),
                 notes = COALESCE($9, notes),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = $10 RETURNING *;
+            WHERE id = $10 AND chamber_owner_id::text = $12::text RETURNING *;
         `;
-        const values = [case_number, section, court_name, client_name, client_phone ? cleanPhone(client_phone) : null, opponent_name, next_hearing_date || null, current_status, notes, id];
+        const values = [case_number, section, court_name, client_name, client_phone ? cleanPhone(client_phone) : null, opponent_name, next_hearing_date || null, current_status, notes, caseId, dateWasSent, String(req.user.id)];
         const result = await db.query(query, values);
 
         if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Case not found.' });
@@ -298,8 +314,12 @@ exports.updateCase = async (req, res) => {
 // 8. Delete a case
 exports.deleteCase = async (req, res) => {
     try {
-        const { id } = req.params;
-        const result = await db.query('DELETE FROM cases WHERE id = $1 RETURNING id;', [id]);
+        const caseId = parseCaseId(req.params.id);
+        if (!caseId) return res.status(404).json({ success: false, message: 'Case not found.' });
+        const result = await db.query(
+            'DELETE FROM cases WHERE id = $1 AND chamber_owner_id::text = $2::text RETURNING id;',
+            [caseId, String(req.user.id)]
+        );
         if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Case not found.' });
         res.status(200).json({ success: true, message: 'Case removed successfully.' });
     } catch (error) {
@@ -309,9 +329,9 @@ exports.deleteCase = async (req, res) => {
 
 // 9. Update case notes (FIXED: Properly exported and querying chamber_owner_id)
 exports.updateCaseNotes = async (req, res) => {
-    console.log("=== HIT UPDATE CASE NOTES ROUTE ===", req.params, req.body);
     try {
-        const { id } = req.params;
+        const id = parseCaseId(req.params.id);
+        if (!id) return res.status(404).json({ success: false, message: 'Case not found or unauthorized.' });
         const { notes } = req.body;
         const lawyerId = req.user.id;
 
