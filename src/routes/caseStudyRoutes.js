@@ -4,12 +4,8 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const { GoogleGenAI } = require('@google/genai');
 
-let authenticateToken;
-try {
-    authenticateToken = require('../middleware/authenticateToken');
-} catch (e) {
-    authenticateToken = require('../middleware/auth');
-}
+const { authenticateToken } = require('../middleware/authenticateToken');
+const { getAiPricing } = require('../utils/aiPricing');
 
 // 1. COLLECT & SANITIZE ACTIVE KEYS
 const GEMINI_KEYS = [
@@ -106,27 +102,65 @@ const ensureUsageTable = async () => {
     }
 };
 
+
+// AI uses this month for the chamber (staff share the lawyer's count)
+async function countUsesThisMonth(userId) {
+    try {
+        const usageQuery = await db.query(`
+            SELECT COUNT(*) as total_used FROM ai_usage_logs
+            WHERE user_id = $1 AND used_at >= date_trunc('month', CURRENT_TIMESTAMP)
+        `, [String(userId)]);
+        return parseInt(usageQuery.rows[0]?.total_used) || 0;
+    } catch (e) {
+        return 0;
+    }
+}
+
+// Decide whether this AI use is free or how much it costs, based on the admin's AI plan.
+// Returns { ok: true, price } or { ok: false, status, message }.
+async function checkAiAccess(req, userId) {
+    const pricing = await getAiPricing();
+    if (pricing.mode === 'free' || pricing.price_per_use <= 0) return { ok: true, price: 0 };
+
+    const used = await countUsesThisMonth(userId);
+    if (used < pricing.free_per_month) return { ok: true, price: 0 };
+
+    const price = pricing.price_per_use;
+    if (req.user.is_staff) {
+        return { ok: false, status: 403, message: 'Free AI uses for this month are finished. Only the lawyer can use paid AI from the wallet.' };
+    }
+    const walletQuery = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);
+    const balance = walletQuery.rows.length > 0 ? parseFloat(walletQuery.rows[0].wallet_balance) || 0 : 0;
+    if (balance < price) {
+        return { ok: false, status: 402, message: `Your ${pricing.free_per_month} free AI uses for this month are finished. Please top up your wallet (৳${price.toFixed(2)} needed).` };
+    }
+    return { ok: true, price };
+}
+
+// Take the fee from the wallet in one step, so two requests at once can't overspend.
+async function chargeWallet(userId, price, type, description) {
+    const r = await db.query(
+        'UPDATE users SET wallet_balance = wallet_balance - $1 WHERE id = $2 AND wallet_balance >= $1 RETURNING wallet_balance',
+        [price, userId]
+    );
+    if (r.rowCount === 0) return false;
+    await db.query(
+        `INSERT INTO wallet_transactions (user_id, amount, transaction_type, description) VALUES ($1, $2, $3, $4)`,
+        [String(userId), -price, type, description]
+    ).catch(() => console.warn('Wallet log skip'));
+    return true;
+}
+
 // GET: Fetch Quota safely
 router.get('/quota', authenticateToken, async (req, res) => {
+    const pricing = await getAiPricing();
+    const base = { success: true, mode: pricing.mode, free_per_month: pricing.free_per_month, price_per_use: pricing.price_per_use };
     try {
         const userId = getUserId(req);
-        if (!userId) {
-            return res.json({ success: true, used_this_month: 0, free_remaining: 20, wallet_balance: 0.00 });
-        }
+        if (!userId) return res.json({ ...base, used_this_month: 0, free_remaining: pricing.free_per_month, wallet_balance: 0 });
 
         await ensureUsageTable();
-
-        let usedThisMonth = 0;
-        try {
-            const usageQuery = await db.query(`
-                SELECT COUNT(*) as total_used FROM ai_usage_logs
-                WHERE user_id = $1 AND EXTRACT(MONTH FROM used_at) = EXTRACT(MONTH FROM CURRENT_DATE)
-                  AND EXTRACT(YEAR FROM used_at) = EXTRACT(YEAR FROM CURRENT_DATE)
-            `, [String(userId)]);
-            usedThisMonth = parseInt(usageQuery.rows[0]?.total_used) || 0;
-        } catch (e) {}
-
-        const freeRemaining = Math.max(0, 20 - usedThisMonth);
+        const usedThisMonth = await countUsesThisMonth(userId);
 
         let walletBalance = 0.00;
         try {
@@ -138,10 +172,15 @@ router.get('/quota', authenticateToken, async (req, res) => {
             console.warn('Wallet fetch warning:', wErr.message);
         }
 
-        res.json({ success: true, used_this_month: usedThisMonth, free_remaining: freeRemaining, wallet_balance: walletBalance });
+        res.json({
+            ...base,
+            used_this_month: usedThisMonth,
+            free_remaining: Math.max(0, pricing.free_per_month - usedThisMonth),
+            wallet_balance: walletBalance
+        });
     } catch (err) {
         console.error('Quota Route Crash Protected:', err.message);
-        res.json({ success: true, used_this_month: 0, free_remaining: 20, wallet_balance: 0.00 });
+        res.json({ ...base, used_this_month: 0, free_remaining: pricing.free_per_month, wallet_balance: 0.00 });
     }
 });
 
@@ -159,28 +198,14 @@ router.post('/analyze', authenticateToken, async (req, res) => {
         const promptLang = language === 'en' ? 'English' : 'Bengali (বাংলা)';
         const cacheKey = getCacheKey({ images, promptLang });
         if (analysisCache.has(cacheKey)) {
+            // Same document already analysed: return it again without counting or charging
             return res.json({ success: true, analysis: analysisCache.get(cacheKey), charged: false });
         }
 
         await ensureUsageTable();
 
-        let usedThisMonth = 0;
-        try {
-            const usageQuery = await db.query(`
-                SELECT COUNT(*) as total_used FROM ai_usage_logs
-                WHERE user_id = $1 AND EXTRACT(MONTH FROM used_at) = EXTRACT(MONTH FROM CURRENT_DATE)
-                  AND EXTRACT(YEAR FROM used_at) = EXTRACT(YEAR FROM CURRENT_DATE)
-            `, [String(userId)]);
-            usedThisMonth = parseInt(usageQuery.rows[0]?.total_used) || 0;
-        } catch (e) {}
-
-        const isFree = usedThisMonth < 20;
-
-        if (!isFree) {
-            const walletQuery = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);
-            const balance = walletQuery.rows.length > 0 ? parseFloat(walletQuery.rows[0].wallet_balance) : 0;
-            if (balance < 1.00) return res.status(402).json({ success: false, message: 'Free quota (20 scans) exceeded. Please top-up your wallet (1 TK required).' });
-        }
+        const access = await checkAiAccess(req, userId);
+        if (!access.ok) return res.status(access.status).json({ success: false, message: access.message });
 
         const legalPrompt = `You are a senior legal research assistant in Bangladesh analyzing legal documents. Include specific legal Section names and numbers.
 Review the provided document image(s) thoroughly and formulate your response strictly in ${promptLang}.
@@ -209,14 +234,10 @@ Format your analysis covering:
         let charged = false;
         let chargeAmount = "0.00";
 
-        if (!isFree) {
-            await db.query('UPDATE users SET wallet_balance = wallet_balance - 1.00 WHERE id = $1', [userId]);
-            chargeAmount = "1.00";
-            charged = true;
-            await db.query(
-                `INSERT INTO wallet_transactions (user_id, amount, transaction_type, description) VALUES ($1, $2, 'AI_SCAN', 'Paid AI Case Study')`,
-                [String(userId), -1.00]
-            ).catch(e => console.warn("Wallet log skip"));
+        if (access.price > 0) {
+            charged = await chargeWallet(userId, access.price, 'AI_SCAN', 'Paid AI Case Study');
+            if (!charged) return res.status(402).json({ success: false, message: 'Not enough wallet balance. Please top up and try again.' });
+            chargeAmount = access.price.toFixed(2);
         }
 
         await db.query('INSERT INTO ai_usage_logs (user_id, charged_amount) VALUES ($1, $2::numeric)', [String(userId), chargeAmount]).catch(e => console.error("Usage log error"));
@@ -240,18 +261,11 @@ router.post('/chat', authenticateToken, async (req, res) => {
 
         await ensureUsageTable();
         const isNewDiscussion = !previousAnalysis || previousAnalysis.trim() === '';
-        let isFree = true;
+        let access = { ok: true, price: 0 };
 
         if (isNewDiscussion) {
-            const usageQuery = await db.query(`SELECT COUNT(*) as total_used FROM ai_usage_logs WHERE user_id = $1 AND EXTRACT(MONTH FROM used_at) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM used_at) = EXTRACT(YEAR FROM CURRENT_DATE)`, [String(userId)]);
-            const usedThisMonth = parseInt(usageQuery.rows[0]?.total_used) || 0;
-            isFree = usedThisMonth < 20;
-
-            if (!isFree) {
-                const walletQuery = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);
-                const balance = walletQuery.rows.length > 0 ? parseFloat(walletQuery.rows[0].wallet_balance) : 0;
-                if (balance < 1.00) return res.status(402).json({ success: false, message: 'Free quota (20 cases) exceeded. Please top-up your wallet (1 TK required).' });
-            }
+            access = await checkAiAccess(req, userId);
+            if (!access.ok) return res.status(access.status).json({ success: false, message: access.message });
         }
 
         const promptLang = language === 'en' ? 'English' : 'Bengali (বাংলা)';
@@ -285,11 +299,10 @@ Do not use markdown asterisks (**) or hashes (#).\n`;
         let charged = false;
         if (isNewDiscussion) {
             let chargeAmount = "0.00";
-            if (!isFree) {
-                await db.query('UPDATE users SET wallet_balance = wallet_balance - 1.00 WHERE id = $1', [userId]);
-                chargeAmount = "1.00";
-                charged = true;
-                await db.query(`INSERT INTO wallet_transactions (user_id, amount, transaction_type, description) VALUES ($1, $2, 'AI_CHAT', 'Paid AI Case Discussion')`, [String(userId), -1.00]).catch(e=>e);
+            if (access.price > 0) {
+                charged = await chargeWallet(userId, access.price, 'AI_CHAT', 'Paid AI Case Discussion');
+                if (!charged) return res.status(402).json({ success: false, message: 'Not enough wallet balance. Please top up and try again.' });
+                chargeAmount = access.price.toFixed(2);
             }
             await db.query('INSERT INTO ai_usage_logs (user_id, charged_amount) VALUES ($1, $2::numeric)', [String(userId), chargeAmount]).catch(e=>e);
         }

@@ -3,8 +3,13 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const jwt = require('jsonwebtoken');
 require('dotenv').config();
+
+// Login tokens cannot be signed or checked safely without a secret
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
+    console.error('FATAL: JWT_SECRET is missing or too short (min 16 characters). Set it in the environment.');
+    process.exit(1);
+}
 
 // 1. Initialize background jobs
 require('./cron/reminders');
@@ -87,31 +92,7 @@ app.use('/api/auth', authLimiter);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// 6. Admin Protection Middleware for Gateway Saving
-const verifyAdmin = async (req, res, next) => {
-    try {
-        const authHeader = req.headers.authorization;
-        if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            return res.status(401).json({ success: false, message: 'Unauthorized: No token provided' });
-        }
-
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-        // Verify user is actually an admin in the database
-        const userCheck = await db.query('SELECT role, is_admin FROM users WHERE id = $1', [decoded.id]);
-        const user = userCheck.rows[0];
-
-        if (!user || (user.role !== 'admin' && user.role !== 'superadmin' && !user.is_admin)) {
-            return res.status(403).json({ success: false, message: 'Forbidden: Admin access required' });
-        }
-
-        req.user = decoded;
-        next();
-    } catch (err) {
-        return res.status(401).json({ success: false, message: 'Invalid or expired token' });
-    }
-};
+const { authenticateToken, requireAdmin } = require('./middleware/authenticateToken');
 
 // Apply Routes
 app.use('/api/auth', authRoutes);
@@ -132,35 +113,39 @@ app.get('/api/health', (req, res) => {
     res.status(200).json({ status: 'OK', message: 'Lawyer Diary API is running smoothly' });
 });
 
-// 1. GET ROUTE: Fetches gateways for BOTH Admin Panel and Top-Up Modal
-app.get('/api/gateways', async (req, res) => {
+// Payment gateways (bKash/Nagad numbers) are saved by the Master Admin panel in
+// system_settings.payment_gateways and shown on the Top-Up screen via
+// /api/payment/gateways. This older endpoint now reads the same setting.
+app.get('/api/gateways', authenticateToken, async (req, res) => {
     try {
-        const result = await db.query('SELECT id, provider, account_number, account_type, is_active FROM payment_gateways WHERE is_active = true ORDER BY id ASC');
-        res.json({ success: true, gateways: result.rows });
+        const result = await db.query("SELECT setting_value FROM system_settings WHERE setting_key = 'payment_gateways'");
+        let gateways = [];
+        if (result.rows.length > 0 && result.rows[0].setting_value) gateways = JSON.parse(result.rows[0].setting_value);
+        res.json({ success: true, gateways });
     } catch (err) {
         console.error("GET Gateways Error:", err);
         res.status(500).json({ success: false, message: 'Failed to fetch gateways. Please try again later.' });
     }
 });
 
-// 2. POST ROUTE: Protected so ONLY Admin can save gateways
-app.post('/api/gateways/save', verifyAdmin, async (req, res) => {
+// Saving gateways also writes the shared setting (admin only)
+app.post('/api/gateways/save', authenticateToken, requireAdmin, async (req, res) => {
     const { gateways } = req.body;
     if (!Array.isArray(gateways)) {
         return res.status(400).json({ success: false, message: 'Invalid gateway data' });
     }
-
     try {
-        await db.query('DELETE FROM payment_gateways');
-
-        for (const g of gateways) {
-            if (g.account_number && g.account_number.trim() !== '') {
-                await db.query(
-                    'INSERT INTO payment_gateways (provider, account_number, account_type, is_active) VALUES ($1, $2, $3, $4)',
-                    [g.provider, g.account_number.trim(), g.account_type, true]
-                );
-            }
-        }
+        const cleaned = gateways
+            .filter(g => g && String(g.number || g.account_number || '').trim() !== '')
+            .map(g => ({
+                provider: String(g.provider || 'bKash'),
+                number: String(g.number || g.account_number).trim(),
+                type: String(g.type || g.account_type || 'personal')
+            }));
+        await db.query(`
+            INSERT INTO system_settings (setting_key, setting_value) VALUES ('payment_gateways', $1)
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value
+        `, [JSON.stringify(cleaned)]);
         res.json({ success: true, message: 'Gateways saved securely' });
     } catch (err) {
         console.error("POST Gateways Error:", err);
