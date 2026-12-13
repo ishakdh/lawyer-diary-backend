@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../config/db');
 const rateLimit = require('express-rate-limit');
-const { sendOtpEmail, sendAccountExistsEmail } = require('../utils/email');
+const { sendOtpEmail, sendAccountExistsEmail, sendWelcomeEmail } = require('../utils/email');
 const { authenticateToken, requireOwner } = require('../middleware/authenticateToken');
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -296,6 +296,13 @@ router.post('/register-verify', async (req, res) => {
 
         await db.query('DELETE FROM otp_sessions WHERE phone_number = $1', [phone]);
         res.status(201).json({ success: true, message: 'Registration successful!', user: newUser.rows[0] });
+
+        // Welcome email with the user guide. Sent in the background so a slow or
+        // failing mail server never delays or breaks the sign-up itself.
+        if (email) {
+            sendWelcomeEmail({ to: email, name: newUser.rows[0].full_name })
+                .catch((err) => console.error('[EMAIL] Welcome email error:', err.message));
+        }
     } catch (error) {
         if (error.code === '23505') {
             return res.status(400).json({ success: false, message: 'This phone number or email is already registered.' });
